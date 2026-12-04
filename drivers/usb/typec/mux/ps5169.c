@@ -21,6 +21,7 @@
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
+#include <linux/usb/typec_retimer.h>
 
 /* DP EQ：0x52 bit6:4、0x5e bit2:0 */
 #define PS5169_DP_EQ0_REG		0x52
@@ -157,6 +158,7 @@ struct ps5169 {
 
 	struct typec_switch_dev *sw;
 	struct typec_mux_dev *mux;
+	struct typec_retimer *retimer;
 
 	struct mutex lock; /* 串行化 switch/mux 与 PM 访问 */
 
@@ -422,19 +424,18 @@ static int ps5169_write_mode(struct ps5169 *priv, enum ps5169_opmode opmode)
 	return 0;
 }
 
-static int ps5169_mux_set(struct typec_mux_dev *mux,
-			  struct typec_mux_state *state)
+static int ps5169_set_mode(struct ps5169 *priv, unsigned long mode,
+			   struct typec_altmode *alt)
 {
-	struct ps5169 *priv = typec_mux_get_drvdata(mux);
 	enum ps5169_opmode opmode;
 	bool reinit;
 	int ret;
 
-	if (state->mode >= TYPEC_STATE_MODAL &&
-	    (!state->alt || state->alt->svid != USB_TYPEC_DP_SID))
+	if (mode >= TYPEC_STATE_MODAL &&
+	    (!alt || alt->svid != USB_TYPEC_DP_SID))
 		return -EINVAL;
 
-	switch (state->mode) {
+	switch (mode) {
 	case TYPEC_STATE_SAFE:
 		opmode = PS5169_OP_SAFE;
 		break;
@@ -456,7 +457,7 @@ static int ps5169_mux_set(struct typec_mux_dev *mux,
 
 	/* 与 vendor 一致：每次进入 USB/DP 模式都重新初始化芯片 */
 	reinit = (opmode != PS5169_OP_SAFE) &&
-		 (priv->mode != state->mode || priv->opmode != opmode);
+		 (priv->mode != mode || priv->opmode != opmode);
 
 	ret = ps5169_power_on(priv);
 	if (!ret && reinit)
@@ -464,11 +465,25 @@ static int ps5169_mux_set(struct typec_mux_dev *mux,
 	if (!ret)
 		ret = ps5169_write_mode(priv, opmode);
 	if (!ret)
-		priv->mode = state->mode;
+		priv->mode = mode;
 
 	mutex_unlock(&priv->lock);
 
 	return ret;
+}
+
+static int ps5169_mux_set(struct typec_mux_dev *mux,
+			  struct typec_mux_state *state)
+{
+	return ps5169_set_mode(typec_mux_get_drvdata(mux), state->mode,
+			       state->alt);
+}
+
+static int ps5169_retimer_set(struct typec_retimer *retimer,
+			      struct typec_retimer_state *state)
+{
+	return ps5169_set_mode(typec_retimer_get_drvdata(retimer), state->mode,
+			       state->alt);
 }
 
 static int ps5169_switch_set(struct typec_switch_dev *sw,
@@ -607,6 +622,7 @@ static int ps5169_probe(struct i2c_client *client)
 	struct device *dev = &client->dev;
 	struct typec_switch_desc sw_desc = { };
 	struct typec_mux_desc mux_desc = { };
+	struct typec_retimer_desc retimer_desc = { };
 	struct ps5169 *priv;
 	int ret;
 
@@ -711,10 +727,23 @@ static int ps5169_probe(struct i2c_client *client)
 		goto err_unregister_switch;
 	}
 
+	retimer_desc.drvdata = priv;
+	retimer_desc.fwnode = dev_fwnode(dev);
+	retimer_desc.set = ps5169_retimer_set;
+
+	priv->retimer = typec_retimer_register(dev, &retimer_desc);
+	if (IS_ERR(priv->retimer)) {
+		ret = dev_err_probe(dev, PTR_ERR(priv->retimer),
+				    "failed to register typec retimer\n");
+		goto err_unregister_mux;
+	}
+
 	dev_info(dev, "PS5169 redriver registered\n");
 
 	return 0;
 
+err_unregister_mux:
+	typec_mux_unregister(priv->mux);
 err_unregister_switch:
 	typec_switch_unregister(priv->sw);
 err_power_off:
@@ -727,6 +756,7 @@ static void ps5169_remove(struct i2c_client *client)
 {
 	struct ps5169 *priv = i2c_get_clientdata(client);
 
+	typec_retimer_unregister(priv->retimer);
 	typec_mux_unregister(priv->mux);
 	typec_switch_unregister(priv->sw);
 

@@ -575,22 +575,31 @@
  *                  qcom,vdd-voltage-level = <0 0xd6d80 0xd6d80> (0.88V)
  */
 &usb_1 {
-	/* USB2-only（同 sm8450-xiaomi-cupid 的 USB2 配置） */
-	qcom,select-utmi-as-pipe-clk;
+	/*
+	 * 双角色：USB2 走 hsphy、USB3 走 QMP combo PHY。
+	 * 不能再保留 qcom,select-utmi-as-pipe-clk：该属性只适用于 USB2-only，
+	 * 会绕开 QMP 的 pipe 时钟，导致 USB3/DP 通道无法建立。
+	 */
 	status = "okay";
 };
 
 &usb_1_dwc3 {
 	/*
-	 * 注意：曾尝试改为 OTG + usb-role-switch + QMP USB3 PHY（为让 typec
-	 * supplier 链完整以协商 DP altmode），但该配置会导致 yudi 启动阶段
-	 * 黑屏且 USB 不枚举（疑似 dwc3/typec/combo-phy 启动期冲突）。已回退。
-	 * DP 外接屏需另行以可观测方式（pstore 抓 panic）逐步验证，勿直接启用。
+	 * OTG 双角色，数据角色来自 ADSP 充电 PD（pmic-glink/UCSI）。
+	 * 早期改成 OTG 时启动黑屏，当时 QMP combo PHY 仍用 sm8450 兼容项
+	 * （驱动里映射到 sm8350 参数表），USB3/DP serdes 初始化超时；本版
+	 * 同时修正 qmpphy 的 compatible，见下。
+	 *
+	 * role-switch-default-mode = host：UCSI 对不认识的外设（键鼠/扩展坞）
+	 * 会报 USB_ROLE_NONE，dwc3 会落到默认角色；默认 host 才能让 Type-C
+	 * 直接接鼠标键盘。initramfs 在启动时会显式写 device 角色，保住
+	 * USB gadget 网络调试通道，之后由 PD 通知切回 host。
 	 */
-	dr_mode = "peripheral";
-	maximum-speed = "high-speed";
-	phys = <&usb_1_hsphy>;
-	phy-names = "usb2-phy";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "host";
+	phys = <&usb_1_hsphy>, <&usb_1_qmpphy QMP_USB43DP_USB3_PHY>;
+	phy-names = "usb2-phy", "usb3-phy";
 	status = "okay";
 };
 
@@ -613,6 +622,12 @@
  * 该对应关系与 sm8450-hdk 的 vdda-phy=l6b_1p2 / vdda-pll=l1b_0p91 一致。
  */
 &usb_1_qmpphy {
+	/*
+	 * 必须用 sm8475 参数表。sm8450 兼容项在驱动里映射到 sm8350 的
+	 * serdes/PLL 参数，与 yudi 的 sm8475 PHY 不匹配，DP PHY poweron
+	 * 会一直返回 -110（serdes PLL 锁不上）。
+	 */
+	compatible = "qcom,sm8475-qmp-usb3-dp-phy", "qcom,sm8450-qmp-usb3-dp-phy";
 	status = "okay";
 
 	vdda-phy-supply = <&vreg_l10c_1p2>;
@@ -637,9 +652,9 @@
  * AUX/HPD 经 fsa4480 切到 SBU。主线上只需使能 DP 控制器并给出 lane 数，
  * HPD 由 DP 控制器自身的 AUX block 处理。
  *
- * 注意：真正进入 DP Alt Mode 需要 pmic_glink_altmode 通知（依赖 ADSP），
- * 且 SS 链路上还有一颗 Parade PS5169 redriver（主线无驱动），
- * 因此仅靠本段 DTS 不足以点亮外接屏。
+ * 注意：真正进入 DP Alt Mode 需要 pmic_glink_altmode 通知（依赖 ADSP）。
+ * SS 链路上的 Parade PS5169 redriver 已实现主线驱动并注册为 typec retimer，
+ * 由 altmode 在 DP/USB 状态切换时配置。
  */
 &mdss_dp0 {
 	status = "okay";
@@ -726,6 +741,8 @@
 			reg = <0>;
 			power-role = "dual";
 			data-role = "dual";
+			/* SS 链路上的 PS5169 redriver，由 altmode 按 DP/USB 状态驱动 */
+			retimer-switch = <&ps5169>;
 
 			ports {
 				#address-cells = <1>;
@@ -1436,15 +1453,18 @@
  * enable GPIO = GPIO58（vendor 属性 mi,ps5169-enable=<&tlmm 58 0>）。
  * orientation GPIO91 已被 QMP phy 的 port-select 占用，方向改由 pmic-glink
  * 的 typec_switch 下发，故此处不声明 orientation-gpios。
- * 第一版仅验证 i2c + enable GPIO + 驱动 probe；DP 模式链路挂接后续再做。
+ * 驱动注册为 typec retimer（retimer-switch），连接器节点通过
+ * retimer-switch = <&ps5169> 引用，altmode 在 DP/USB 状态切换时配置芯片。
  */
 &i2c9 {
 	status = "okay";
 
-	ps5169@28 {
+	ps5169: ps5169@28 {
 		compatible = "mi,ps5169";
 		reg = <0x28>;
 		enable-gpios = <&tlmm 58 GPIO_ACTIVE_HIGH>;
+		/* 作为 typec retimer 由 pmic-glink altmode 驱动 DP/USB 通道 */
+		retimer-switch;
 	};
 };
 
